@@ -1,6 +1,7 @@
 import type { Patch } from "../produce/types.js";
 import type { EncryptionKeyInput } from "./crypto.js";
 import type { StorageCodec } from "./codec.js";
+import type { MutationMap } from "./outbox.js";
 
 export type { StorageCodec } from "./codec.js";
 
@@ -56,12 +57,17 @@ export interface SyncraftLogger {
   debug?(message: string, ...args: unknown[]): void;
 }
 
-export interface BaseSyncStoreConfig<T> {
+export interface BaseSyncStoreConfig<T, TMutations extends MutationMap<T> = MutationMap<T>> {
   readonly storageKey: string;
   readonly initialState?: T | undefined;
   readonly maxOutboxSize?: number | undefined;
   readonly overflowStrategy?: OutboxOverflowStrategy | undefined;
   readonly onOverflow?: ((info: OutboxOverflowInfo) => void | Promise<void>) | undefined;
+  /**
+   * Named mutation handlers callable through `store.mutate(name, ...args)`.
+   * Handlers are snapshotted when the store is created.
+   */
+  readonly mutations?: TMutations | undefined;
   /**
    * Optional storage codec used to encode all persisted state and outbox payloads at rest.
    * When provided, it takes precedence over `encryptionKey`.
@@ -131,15 +137,24 @@ export interface OutboxOverflowInfo {
   readonly strategy: OutboxOverflowStrategy;
 }
 
-export interface DocumentSyncStoreConfig<T> extends BaseSyncStoreConfig<T> {
+export interface DocumentSyncStoreConfig<
+  T,
+  TMutations extends MutationMap<T> = MutationMap<T>,
+> extends BaseSyncStoreConfig<T, TMutations> {
   readonly storageMode?: "document" | undefined;
   readonly idField?: never | undefined;
 }
 
-export interface CollectionSyncStoreConfig<T> extends BaseSyncStoreConfig<T> {
+export interface CollectionSyncStoreConfig<
+  T,
+  TMutations extends MutationMap<T> = MutationMap<T>,
+> extends BaseSyncStoreConfig<T, TMutations> {
   readonly storageMode: "collection";
   readonly idField: string;
 }
 
-export type SyncStoreConfig<T> = DocumentSyncStoreConfig<T> | CollectionSyncStoreConfig<T>;
+export type SyncStoreConfig<
+  T,
+  TMutations extends MutationMap<T> = MutationMap<T>,
+> = DocumentSyncStoreConfig<T, TMutations> | CollectionSyncStoreConfig<T, TMutations>;
 

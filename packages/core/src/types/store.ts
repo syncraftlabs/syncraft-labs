@@ -1,10 +1,19 @@
 import type { DraftUpdater, SyncListener, Unsubscribe } from "./updater.js";
-import type { OutboxEntry, ArchivedOutboxEntry } from "./outbox.js";
+import type {
+  OutboxEntry,
+  ArchivedOutboxEntry,
+  MutationArgs,
+  MutationMap,
+} from "./outbox.js";
 
-export interface SyncStore<T> {
+export interface SyncStore<T, TMutations extends MutationMap<T> = MutationMap<T>> {
   get(): Promise<T | undefined>;
   getSnapshot(): T | undefined;
   set(updater: DraftUpdater<T>): Promise<void>;
+  mutate<K extends keyof TMutations & string>(
+    name: K,
+    ...args: MutationArgs<TMutations[K]>
+  ): Promise<void>;
   setServerState(state: T): Promise<void>;
   subscribe(listener: SyncListener<T>): Unsubscribe;
   getOutbox(limit?: number): Promise<readonly OutboxEntry<T>[]>;
