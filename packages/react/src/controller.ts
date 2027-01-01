@@ -75,6 +75,7 @@ export function getOrCreateController<T extends Record<string, unknown>>(
     store = createSyncStore<T>({
       storageKey: key,
       initialState: options.initialState,
+      mutations: options.mutations,
       maxOutboxSize: options.maxOutboxSize,
       overflowStrategy: options.overflowStrategy,
       onOverflow: options.onOverflow,

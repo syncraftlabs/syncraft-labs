@@ -1,10 +1,37 @@
 import type { Patch } from "../produce/index.js";
 
+export type MutationHandler<T, TArgs = unknown> = (
+  draft: T,
+  args: TArgs,
+) => void | T;
+
+export type MutationMap<T> = Record<string, MutationHandler<T, any>>;
+
+type IsAny<T> = 0 extends 1 & T ? true : false;
+
+export type MutationArgs<THandler> = [THandler] extends [never]
+  ? []
+  : THandler extends (...args: infer TParams) => unknown
+    ? TParams extends [unknown, ...infer TRest]
+      ? TRest extends readonly [infer TFirst, ...unknown[]]
+        ? IsAny<TFirst> extends true
+          ? [args?: TFirst]
+          : TRest
+        : TRest
+      : []
+    : never;
+
+export interface OutboxMutation {
+  readonly name: string;
+  readonly args: unknown;
+}
+
 export interface OutboxEntry<_T = unknown> {
   readonly id: string;
   readonly timestamp: number;
   readonly patches: readonly Patch[];
   readonly inversePatches: readonly Patch[];
+  readonly mutation?: OutboxMutation | undefined;
 }
 
 export interface ArchivedOutboxEntry<_T = unknown> extends OutboxEntry<_T> {

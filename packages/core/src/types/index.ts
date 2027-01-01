@@ -14,6 +14,10 @@ export type {
 } from "./config.js";
 export type { StorageCodec } from "./codec.js";
 export type {
+  MutationHandler,
+  MutationMap,
+  MutationArgs,
+  OutboxMutation,
   OutboxEntry,
   ArchivedOutboxEntry,
   OutboxAck,

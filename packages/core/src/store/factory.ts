@@ -1,7 +1,7 @@
 import { produceWithPatches, type Patch } from "../produce/index.js";
 import { compactOutbox as compactOutboxFn } from "../compact.js";
 import { isDevMode, deepFreeze, assertNoCycles, validateStateShape } from "../guards/index.js";
-import type { DraftUpdater, OutboxEntry, ArchivedOutboxEntry, SyncListener, SyncStore, SyncStoreConfig, Unsubscribe } from "../types/index.js";
+import type { DraftUpdater, OutboxEntry, OutboxMutation, ArchivedOutboxEntry, MutationArgs, MutationHandler, MutationMap, SyncListener, SyncStore, SyncStoreConfig, Unsubscribe } from "../types/index.js";
 import { closeDB, countOutbox, deleteSyncDB, openSyncDB, readOutbox, readState, writeState, readCollectionState, writeCollectionState, clearOutbox as clearOutboxStorage, archiveOutbox, readArchivedOutbox, clearArchivedOutbox as clearArchivedOutboxStorage, readSchemaVersion, writeSchemaVersion } from "../storage.js";
 import { SyncraftError } from "../errors.js";
 import { createMonotonicClock, generateId } from "../utils/id.js";
@@ -15,7 +15,17 @@ import { createAesGcmCodec } from "../crypto/index.js";
 import type { StorageCodec } from "../types/codec.js";
 
 
-export function createSyncStore<T extends Record<string, unknown>>(config: SyncStoreConfig<T>): SyncStore<T> {
+export function createSyncStore<
+  T extends Record<string, unknown>,
+  TMutations extends MutationMap<T>,
+>(config: SyncStoreConfig<T, TMutations>): SyncStore<T, TMutations>;
+export function createSyncStore<T extends Record<string, unknown>>(
+  config: SyncStoreConfig<T>,
+): SyncStore<T>;
+export function createSyncStore<
+  T extends Record<string, unknown>,
+  TMutations extends MutationMap<T> = MutationMap<T>,
+>(config: SyncStoreConfig<T, TMutations>): SyncStore<T, TMutations> {
   const { storageKey } = config;
   if (config.initialState !== undefined && isDevMode()) {
     assertNoCycles(config.initialState, `initialState for store "${storageKey}"`);
@@ -27,6 +37,21 @@ export function createSyncStore<T extends Record<string, unknown>>(config: SyncS
   }
   const ctx = createStoreContext<T>(config, createMonotonicClock());
   ctx.initialState = processedInitialState;
+
+  const mutationRegistry: Record<string, unknown> = Object.create(null);
+  if (config.mutations) {
+    for (const [name, handler] of Object.entries(config.mutations)) {
+      mutationRegistry[name] = handler;
+    }
+  }
+
+  function resolveMutation(name: string): MutationHandler<T, unknown> | undefined {
+    if (!Object.prototype.hasOwnProperty.call(mutationRegistry, name)) return undefined;
+    const handler = mutationRegistry[name];
+    return typeof handler === "function"
+      ? (handler as MutationHandler<T, unknown>)
+      : undefined;
+  }
 
   if (config.codec && config.encryptionKey) {
     ctx.logger.warn(
@@ -139,7 +164,99 @@ export function createSyncStore<T extends Record<string, unknown>>(config: SyncS
     notifyOutboxListeners();
   };
 
-  const store: SyncStore<T> = {
+  const executeWrite = async (
+    updater: DraftUpdater<T>,
+    mutation?: OutboxMutation,
+  ): Promise<void> => {
+    assertNotDestroyed();
+    const release = await acquireLock();
+    try {
+      const epoch = ctx.purgeEpoch;
+      const currentDB = assertDB();
+      const baseState = ctx.memoryState ?? ctx.initialState;
+      let nextState: T;
+      let patches: Patch[];
+      let inversePatches: Patch[];
+      if (baseState === undefined) {
+        if (mutation) {
+          throw new SyncraftError(
+            `[Syncraft Labs] Cannot call mutate("${mutation.name}") on store "${storageKey}" - no state exists. Either provide an initialState in the config, call hydrate() first, or ensure the store has been populated via a fetcher.`,
+            { source: "store", retryable: false },
+          );
+        }
+        try {
+          const result = updater(undefined as unknown as T);
+          if (result === undefined) throw new Error("No replacement state returned");
+          nextState = result;
+        } catch {
+          throw new Error(`[Syncraft Labs] Cannot call set() on store "${storageKey}" - no state exists. Either provide an initialState in the config, call hydrate() first, or ensure the store has been populated via a fetcher.`);
+        }
+        patches = [{ op: "replace", path: [], value: nextState }];
+        inversePatches = [{ op: "replace", path: [], value: undefined }];
+      } else {
+        const [producedState, producedPatches, producedInverse] = produceWithPatches(baseState, updater) as [T, Patch[], Patch[]];
+        nextState = producedState;
+        patches = producedPatches;
+        inversePatches = producedInverse;
+      }
+      if (nextState === baseState) return;
+      await enforceOutboxLimit(
+        currentDB,
+        storageKey,
+        ctx.maxOutboxSize,
+        ctx.overflowStrategy,
+        ctx.onOverflow,
+        ctx.logger,
+        runWithForceFlushBypass,
+      );
+      if (ctx.purgeEpoch !== epoch || ctx.db === null) return;
+      const previousState = baseState;
+      const nextMemoryState = isDevMode() ? deepFreeze(nextState) : nextState;
+      ctx.memoryState = nextMemoryState;
+      notifyListeners(ctx.memoryState);
+      if (ctx.channel) ctx.channel.postMessage({ type: "SYNCRAFT_STATE_UPDATE", snapshot: ctx.memoryState });
+      try {
+        const outboxEntry: OutboxEntry<T> = {
+          id: generateId(),
+          timestamp: ctx.getMonotonicTimestamp(),
+          patches,
+          inversePatches,
+          ...(mutation ? { mutation } : {}),
+        };
+        await persistence.persistState(
+          currentDB,
+          ctx.storageMode,
+          nextState,
+          patches,
+          storageKey,
+          ctx.onQuotaExceeded,
+          outboxEntry,
+          activeCodec,
+        );
+        if (ctx.purgeEpoch !== epoch || ctx.db === null) {
+          if (ctx.memoryState === nextMemoryState) ctx.memoryState = undefined;
+          return;
+        }
+        notifyOutboxListeners();
+      } catch (error) {
+        if (ctx.purgeEpoch !== epoch || ctx.db === null) {
+          if (ctx.memoryState === nextMemoryState) ctx.memoryState = undefined;
+          throw error;
+        }
+        ctx.memoryState = previousState;
+        if (previousState !== undefined) notifyListeners(previousState);
+        else ctx.listeners.forEach((listener) => listener(undefined as unknown as T));
+        if (ctx.channel) ctx.channel.postMessage({ type: "SYNCRAFT_STATE_UPDATE", snapshot: ctx.memoryState });
+        ctx.logger.error(`[Syncraft Labs] Persistence failed for store "${storageKey}". Optimistic update has been rolled back.`, error);
+        ctx.onRollback?.(error instanceof Error ? error : new Error(String(error)), previousState);
+        throw error;
+      }
+    } finally {
+      release();
+    }
+  };
+
+  const store: SyncStore<T, TMutations> = {
     async get(): Promise<T | undefined> {
       assertNotDestroyed();
       if (ctx.memoryState !== undefined) return ctx.memoryState;
@@ -163,80 +280,35 @@ export function createSyncStore<T extends Record<string, unknown>>(config: SyncS
       return ctx.memoryState;
     },
     async set(updater: DraftUpdater<T>): Promise<void> {
+      await executeWrite(updater);
+    },
+    async mutate<K extends keyof TMutations & string>(
+      name: K,
+      ...args: MutationArgs<TMutations[K]>
+    ): Promise<void> {
       assertNotDestroyed();
-      const release = await acquireLock();
-      try {
-        const epoch = ctx.purgeEpoch;
-        const currentDB = assertDB();
-        const baseState = ctx.memoryState ?? ctx.initialState;
-        let nextState: T;
-        let patches: Patch[];
-        let inversePatches: Patch[];
-        if (baseState === undefined) {
-          try {
-            const result = updater(undefined as unknown as T);
-            if (result === undefined) throw new Error("No replacement state returned");
-            nextState = result;
-          } catch {
-            throw new Error(`[Syncraft Labs] Cannot call set() on store "${storageKey}" - no state exists. Either provide an initialState in the config, call hydrate() first, or ensure the store has been populated via a fetcher.`);
-          }
-          patches = [{ op: "replace", path: [], value: nextState }];
-          inversePatches = [{ op: "replace", path: [], value: undefined }];
-        } else {
-          const [producedState, producedPatches, producedInverse] = produceWithPatches(baseState, updater) as [T, Patch[], Patch[]];
-          nextState = producedState;
-          patches = producedPatches;
-          inversePatches = producedInverse;
-        }
-        if (nextState === baseState) return;
-        await enforceOutboxLimit(
-          currentDB,
-          storageKey,
-          ctx.maxOutboxSize,
-          ctx.overflowStrategy,
-          ctx.onOverflow,
-          ctx.logger,
-          runWithForceFlushBypass,
+      const mutationName = String(name);
+      const handler = resolveMutation(mutationName);
+      if (!handler) {
+        throw new SyncraftError(
+          `[Syncraft Labs] Mutation "${mutationName}" is not registered for store "${storageKey}".`,
+          { source: "store", retryable: false },
         );
-        if (ctx.purgeEpoch !== epoch || ctx.db === null) return;
-        const previousState = baseState;
-        const nextMemoryState = isDevMode() ? deepFreeze(nextState) : nextState;
-        ctx.memoryState = nextMemoryState;
-        notifyListeners(ctx.memoryState);
-        if (ctx.channel) ctx.channel.postMessage({ type: "SYNCRAFT_STATE_UPDATE", snapshot: ctx.memoryState });
-        try {
-          const outboxEntry: OutboxEntry<T> = { id: generateId(), timestamp: ctx.getMonotonicTimestamp(), patches, inversePatches };
-          await persistence.persistState(
-            currentDB,
-            ctx.storageMode,
-            nextState,
-            patches,
-            storageKey,
-            ctx.onQuotaExceeded,
-            outboxEntry,
-            activeCodec,
-          );
-          if (ctx.purgeEpoch !== epoch || ctx.db === null) {
-            if (ctx.memoryState === nextMemoryState) ctx.memoryState = undefined;
-            return;
-          }
-          notifyOutboxListeners();
-        } catch (error) {
-          if (ctx.purgeEpoch !== epoch || ctx.db === null) {
-            if (ctx.memoryState === nextMemoryState) ctx.memoryState = undefined;
-            throw error;
-          }
-          ctx.memoryState = previousState;
-          if (previousState !== undefined) notifyListeners(previousState);
-          else ctx.listeners.forEach((listener) => listener(undefined as unknown as T));
-          if (ctx.channel) ctx.channel.postMessage({ type: "SYNCRAFT_STATE_UPDATE", snapshot: ctx.memoryState });
-          ctx.logger.error(`[Syncraft Labs] Persistence failed for store "${storageKey}". Optimistic update has been rolled back.`, error);
-          ctx.onRollback?.(error instanceof Error ? error : new Error(String(error)), previousState);
-          throw error;
-        }
-      } finally {
-        release();
       }
+      const rawArgs = args.length > 0 ? args[0] : undefined;
+      let storedArgs: unknown;
+      let handlerArgs: unknown;
+      try {
+        storedArgs = structuredClone(rawArgs);
+        handlerArgs = structuredClone(storedArgs);
+      } catch (error) {
+        throw new SyncraftError(
+          `[Syncraft Labs] Mutation "${mutationName}" for store "${storageKey}" received non-cloneable arguments. Use structured-cloneable values.`,
+          { source: "store", retryable: false, cause: error },
+        );
+      }
+      const mutation: OutboxMutation = { name: mutationName, args: storedArgs };
+      await executeWrite((draft: T) => handler(draft, handlerArgs), mutation);
     },
     async setServerState(newState: T): Promise<void> {
       assertNotDestroyed();

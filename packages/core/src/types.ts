@@ -13,6 +13,10 @@ export type {
   QuotaExceededHandler,
 } from "./types/config.js";
 export type {
+  MutationHandler,
+  MutationMap,
+  MutationArgs,
+  OutboxMutation,
   OutboxEntry,
   ArchivedOutboxEntry,
   OutboxAck,
