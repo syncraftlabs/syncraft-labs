@@ -9,6 +9,8 @@ import { mount } from "@vue/test-utils";
 import { defineComponent, type ShallowRef, type Ref } from "vue";
 import { createSyncStore, SyncraftError, type StorageCodec } from "@syncraft-labs/core";
 import { createSyncraft, useSync } from "../index.js";
+import { getOrCreateController } from "../controller.js";
+import type { StoreRegistry } from "../plugin.js";
 
 // ─────────────────────────────────────────────────────────────
 // Test State Shape
@@ -439,6 +441,27 @@ describe("useSync (Vue)", () => {
       } finally {
         txSpy.mockRestore();
       }
+    });
+
+    it("forwards mutations from useSync options to the core store", async () => {
+      const key = uniqueKey();
+      const registry: StoreRegistry = new Map();
+      const controller = getOrCreateController<TestState>(registry, key, {
+        initialState: INITIAL_STATE,
+        mutations: {
+          increment: (draft: TestState, by: number) => {
+            draft.count += by;
+          },
+        },
+      });
+
+      await controller.store.hydrate();
+      await controller.store.mutate("increment", 3);
+
+      expect(controller.store.getSnapshot()?.count).toBe(3);
+      const outbox = await controller.store.getOutbox();
+      expect(outbox[0]?.mutation).toEqual({ name: "increment", args: 3 });
+      controller.destroy();
     });
   });
 
